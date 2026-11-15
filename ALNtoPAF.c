@@ -173,12 +173,6 @@ void *gen_paf(void *args)
       path->tlen  = Read_Aln_Trace(in,(uint8 *) trace,NULL);
       path->trace = trace;
 
-      // Skip zero-span records. PAFtoALN's contig split for gapped assemblies
-      // can emit an empty piece (abpos==aepos && bbpos==bepos) whose B coordinate
-      // lands past the N-trimmed contig end; it carries no alignment.
-      if (path->abpos == path->aepos && path->bbpos == path->bepos)
-        continue;
-
       acontig = ovl->aread;
       aln->alen = contigs1[acontig].clen;
       bcontig = ovl->bread;
@@ -281,26 +275,14 @@ void *gen_paf(void *args)
           else
             aln->bseq = bact - bmin; 
 
-          if (path->diffs == 0                 // pure-match, or a zero-span segment (a long
-              || path->bbpos == path->bepos    // indel PAFtoALN split off): no realignment,
-              || path->abpos == path->aepos)   // the pure-indel CIGAR is emitted below
-            path->tlen = 0;
-          else
-            { Compute_Trace_PTS(aln,work,TSPACE,GREEDIEST,1,-1);
-              if (path->tlen > 0)      // empty computed trace -> nothing to improve
-                Gap_Improver(aln,work);
-            }
+          Compute_Trace_PTS(aln,work,TSPACE,GREEDIEST,1,-1);
+
+          Gap_Improver(aln,work);
 
           cig->n = 0;
           del = 0;
 
-          if (path->bbpos == path->bepos)          // zero target span: pure query insertion
-            cigar_push(cig,'I',path->aepos - path->abpos);
-          else if (path->abpos == path->aepos)     // zero query span: pure target deletion
-            { cigar_push(cig,'D',path->bepos - path->bbpos);
-              del += path->bepos - path->bbpos;
-            }
-          else if (CIGAR_M && !DIFFS)
+          if (CIGAR_M && !DIFFS)
             { int    k, h, p, x, blen;
               int32 *t = (int32 *) path->trace;
               int    T = path->tlen;
@@ -482,7 +464,7 @@ void *gen_paf(void *args)
           { int x;
 
             stoa("\tdv:f:0.",out);
-            x = (path->aepos > path->abpos) ? 10000 + (int)((10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos)) : 10000;  // patch: avoid /0 on zero-length end pieces
+            x = 10000 + (10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos);
             fputc('0'+((x/1000)%10),out);
             fputc('0'+((x/100)%10),out);
             fputc('0'+((x/10)%10),out);
@@ -628,7 +610,7 @@ void *gen_paf(void *args)
           { int x;
 
             stoa("\tdv:f:0.",out);
-            x = (path->aepos > path->abpos) ? 10000 + (int)((10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos)) : 10000;  // patch: avoid /0 on zero-length end pieces
+            x = 10000 + (10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos);
             fputc('0'+((x/1000)%10),out);
             fputc('0'+((x/100)%10),out);
             fputc('0'+((x/10)%10),out);

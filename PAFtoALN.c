@@ -30,10 +30,8 @@
 #define TSPACE   100
 #define VERSION "0.1"
 
-static int NODIFF = 0;   // -N: write a no-diff .1aln (omit per-window diff X records)
-
-static char *Usage[] =
-            { "[-NT<int(8)>] <alignments:path>[.paf]",
+static char *Usage[] = 
+            { "[-T<int(8)>] <alignments:path>[.paf]",
               " <source1:path>[.1gdb|<fa_extn>|<1_extn>] [<source2:path>[.1gdb|<fa_extn>|<1_extn>]]"
             };
 
@@ -165,20 +163,20 @@ static void cigarPrefix(Cigar_Position *C)
       { case 5:
         case 4:
         case 3:
-          if (apos >= 0 && bpos >= 0)
+          if (apos >= 0 && bpos > 0)
             goto found;
           if (apos < 0 && apos + len >= 0)
             { len  += apos;
               bpos -= apos;
               apos = 0;
-              if (bpos >= 0 && len > 0)   // len==0: op fully in gap, skip it (don't park cursor on a 0-length op)
+              if (bpos >= 0)
                 goto found;
             }
           if (bpos < 0 && bpos + len >= 0)
             { len  += bpos;
               apos -= bpos;
               bpos = 0;
-              if (apos >= 0 && len > 0)   // len==0: op fully in gap, skip it (don't park cursor on a 0-length op)
+              if (apos >= 0)
                 goto found;
             }
           apos += len;
@@ -516,7 +514,6 @@ void *gen_1aln(void *args)
   int    adel, bdel;
   int    bpos, epos;
   int    aend, bend;
-  int    aectg, bectg, bfctg;   // scaffold contig bounds (patch: don't advance past them)
   int    i;
 
   input = fopen(iname,"r");
@@ -565,11 +562,8 @@ void *gen_1aln(void *args)
 
       index = Hash_Lookup(AHASH, fptrs[0]);
       alen  = strtol(fptrs[1], &eptr, 10);
-      // Tolerate gapped assemblies: FASTGA's GDB trims trailing Ns, so the scaffold length
-      // (slen) can be < the PAF's full sequence length. Accept alen >= slen; reject only a
-      // missing name or a PAF shorter than the GDB (a genuine wrong-source mismatch).
-      if (index < 0 || alen < SCAFF1[index].slen)
-        { fprintf(stderr,"%s: Scaffold name %s not found (or shorter than GDB) in first source (offset %lld)\n",
+      if (index < 0 || alen != SCAFF1[index].slen)
+        { fprintf(stderr,"%s: Scaffold name %s not found in first source (offset %lld)\n", 
                          Prog_Name,fptrs[0],(int64) (ftello(input)-linelen));
           exit (1);
         }
@@ -581,12 +575,11 @@ void *gen_1aln(void *args)
       ovl->aread = i;
       ovl->path.abpos = bpos - CONTIG1[i].sbeg;
       ovl->path.aepos = epos - CONTIG1[i].sbeg;
-      aectg = SCAFF1[index].ectg;
 
       index = Hash_Lookup(BHASH, fptrs[5]);
       blen   = strtol(fptrs[6], &eptr, 10);
-      if (index < 0 || blen < SCAFF2[index].slen)
-        { fprintf(stderr,"%s: Scaffold name %s not found (or shorter than GDB) in second source (offset %lld)\n",
+      if (index < 0 || blen != SCAFF2[index].slen)
+        { fprintf(stderr,"%s: Scaffold name %s not found in second source (offset %lld)\n", 
                          Prog_Name,fptrs[5],(int64) (ftello(input)-linelen));
           exit (1);
         }
@@ -611,7 +604,6 @@ void *gen_1aln(void *args)
           ovl->path.bepos = epos - CONTIG2[i].sbeg;
           ovl->flags = 0;
         }
-      bectg = SCAFF2[index].ectg; bfctg = SCAFF2[index].fctg;
 
       for (i = 11; i < nfields; i++)
         if (strncmp(fptrs[i],"cg:Z:",5) == 0)
@@ -658,16 +650,6 @@ void *gen_1aln(void *args)
       fflush(stdout);
 #endif
 
-      if (*C->cptr == '\0')
-        {   // pure-match alignment: cigarPrefix consumed the whole CIGAR. Record it with its
-            // original full coordinates and a single (0,0) tracepoint. ALNtoPAF short-cuts a (0,0) trace to "<aepos-abpos>=".
-          ovl->path.diffs = 0;
-          tps->trace[0] = 0;
-          tps->trace[1] = 0;
-          Write_Aln_Overlap(of,ovl);
-          Write_Aln_Trace(of,tps->trace,2,trace64,0);
-        }
-      else
       while (1)
         { ovl->path.abpos = C->apos;
           ovl->path.bbpos = C->bpos;
@@ -705,13 +687,13 @@ void *gen_1aln(void *args)
               C->cptr += 1;
               C->len   = 0;
             }
-          while (C->apos >= aend && ovl->aread+1 < aectg)
+          while (C->apos >= aend)
             { C->apos += CONTIG1[ovl->aread].sbeg;
               ovl->aread += 1;
               C->apos -= CONTIG1[ovl->aread].sbeg;
               aend = CONTIG1[ovl->aread].clen;
             }
-          while (C->bpos >= bend && (comp ? ovl->bread-1 >= bfctg : ovl->bread+1 < bectg))
+          while (C->bpos >= bend)
             { if (comp)
                 { C->bpos -= CONTIG2[ovl->bread].sbeg+CONTIG2[ovl->bread].clen;
                   ovl->bread -= 1;
@@ -725,9 +707,6 @@ void *gen_1aln(void *args)
                   bend = CONTIG1[ovl->bread].clen;
                 }
             }
-
-          if (C->apos >= aend || C->bpos >= bend)   // terminal end-gap at scaffold edge: stop
-            break;
 
           adel -= C->apos;
           bdel -= C->bpos;
@@ -791,7 +770,7 @@ int main(int argc, char *argv[])
       if (argv[i][0] == '-')
         switch (argv[i][1])
         { default:
-            ARG_FLAGS("N")
+            ARG_FLAGS("")
             break;
           case 'T':
             ARG_POSITIVE(NTHREADS,"Number of threads")
@@ -801,8 +780,6 @@ int main(int argc, char *argv[])
         argv[j++] = argv[i];
     argc = j;
 
-    NODIFF = flags['N'];
-
     if (argc < 3 || argc > 4)
       { fprintf(stderr,"\nUsage: %s %s\n",Prog_Name,Usage[0]);
         fprintf(stderr,"       %*s %s\n",(int) strlen(Prog_Name),"",Usage[1]);
@@ -811,7 +788,6 @@ int main(int argc, char *argv[])
         fprintf(stderr,"           <1_extn>  = any valid 1-code sequence file type\n");
         fprintf(stderr,"\n");
         fprintf(stderr,"      -T: Number of threads to use.\n");
-        fprintf(stderr,"      -N: No-diff: omit per-window diff (X) records (smaller .1aln; -x re-derives diffs).\n");
         exit (1);
       }
 
@@ -922,8 +898,6 @@ int main(int argc, char *argv[])
                                  VERSION,Command_Line,TSPACE,SPATH1,SPATH2,cpath);
     free(cpath);
     free(SPATH1);
-
-    Set_Aln_NoDiff(NODIFF);   // -N: make Write_Aln_Trace omit the per-window diff (X) records
 
     Write_Skeleton(of,gdb1);
     if (ISTWO)
