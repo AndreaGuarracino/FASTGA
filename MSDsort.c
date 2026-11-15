@@ -444,7 +444,7 @@ void msd_sort(uint8 *array, int64 nelem, int rsize, int ksize,
 
             pthread_mutex_lock(&TMUTEX);
  
-            if (Tavail <= 0)                       //  all threads are busy, wait
+            while (Tavail <= 0)                    //  all threads are busy, wait
               pthread_cond_wait(&TCOND,&TMUTEX);
 
             tid = Tstack[--Tavail];                //  thread tid is available
