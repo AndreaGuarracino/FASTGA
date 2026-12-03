@@ -76,6 +76,9 @@ static int    CHAIN_MIN;   //  -c
 static int    ALIGN_MIN;   //  -a
 static double ALIGN_RATE;  //  1.-e
 static int    NTHREADS;    //  -T
+
+#define GIX_MAX_THREADS 32   //  GIXmake refuses -T > 32
+#define GIX_THREADS (NTHREADS > GIX_MAX_THREADS ? GIX_MAX_THREADS : NTHREADS)
 static char  *SORT_PATH;   //  -P
 static int    KEEP;        //  -k
 static int    SYMMETRIC;   //  -S
@@ -4763,10 +4766,10 @@ int main(int argc, char *argv[])
 
         if (LOG_FILE)
           nchar = sprintf(command,"GIXmake%s -L:%s -T%d -P%s %s",
-                          VERBOSE?" -v":"",LOG_PATH,NTHREADS,SORT_PATH,tpath1);
+                          VERBOSE?" -v":"",LOG_PATH,GIX_THREADS,SORT_PATH,tpath1);
         else
           nchar = sprintf(command,"GIXmake%s -T%d -P%s %s",
-                          VERBOSE?" -v":"",NTHREADS,SORT_PATH,tpath1);
+                          VERBOSE?" -v":"",GIX_THREADS,SORT_PATH,tpath1);
         for (k = 0; k < NMASK1; k++)
           nchar += sprintf(command+nchar," #%s",MF1[k]);
         if (system(command) != 0)
@@ -4807,10 +4810,10 @@ int main(int argc, char *argv[])
 
         if (LOG_FILE)
           nchar = sprintf(command,"GIXmake%s -L:%s -T%d -P%s %s",
-                          VERBOSE?" -v":"",LOG_PATH,NTHREADS,SORT_PATH,tpath2);
+                          VERBOSE?" -v":"",LOG_PATH,GIX_THREADS,SORT_PATH,tpath2);
         else
           nchar = sprintf(command,"GIXmake%s -T%d -P%s %s",
-                          VERBOSE?" -v":"",NTHREADS,SORT_PATH,tpath2);
+                          VERBOSE?" -v":"",GIX_THREADS,SORT_PATH,tpath2);
         for (k = 0; k < NMASK2; k++)
           nchar += sprintf(command+nchar," #%s",MF2[k]);
         if (system(command) != 0)
