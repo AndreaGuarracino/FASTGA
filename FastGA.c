@@ -681,7 +681,8 @@ static void *new_merge_thread(void *args)
 
   qcnt = -1;
   for (tbeg = T1->cidx; T1->cidx < tend; Next_Kmer_Entry(T1))
-    { suf1 = T1->csuf;
+    { entry:
+      suf1 = T1->csuf;
 #ifdef DEBUG_MERGE
       printf("Doing %s (%lld)\n",Current_Kmer(T1,tbuffer),T1->cidx); fflush(stdout);
 #endif
@@ -729,8 +730,12 @@ static void *new_merge_thread(void *args)
 #ifdef DEBUG_MERGE
               printf(" ... Empty => to %06x in T1\n",T1->cpre);
 #endif
-              GoTo_Kmer_Index(T1,T1->cidx-1);
-              continue;
+              //  T1 is at the first entry of the next panel: process it without the loop's
+              //    Next_Kmer_Entry.  Stepping back with GoTo_Kmer_Index instead costs an lseek
+              //    and a buffer reload for every empty panel.
+              if (T1->cidx >= tend)
+                break;
+              goto entry;
             }
 
           //  start adpatermer merge for prefix cpre
