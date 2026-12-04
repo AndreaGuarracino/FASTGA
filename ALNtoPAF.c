@@ -275,9 +275,13 @@ void *gen_paf(void *args)
           else
             aln->bseq = bact - bmin; 
 
-          Compute_Trace_PTS(aln,work,TSPACE,GREEDIEST,1,-1);
-
-          Gap_Improver(aln,work);
+          if (path->diffs == 0)        // pure-match alignment (single (0,0) tracepoint)
+            path->tlen = 0;            // skip realignment; the CIGAR loop emits one match block
+          else
+            { Compute_Trace_PTS(aln,work,TSPACE,GREEDIEST,1,-1);
+              if (path->tlen > 0)      // empty computed trace -> nothing to improve
+                Gap_Improver(aln,work);
+            }
 
           cig->n = 0;
           del = 0;
@@ -464,7 +468,7 @@ void *gen_paf(void *args)
           { int x;
 
             stoa("\tdv:f:0.",out);
-            x = 10000 + (10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos);
+            x = (path->aepos > path->abpos) ? 10000 + (int)((10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos)) : 10000;  // patch: avoid /0 on zero-length end pieces
             fputc('0'+((x/1000)%10),out);
             fputc('0'+((x/100)%10),out);
             fputc('0'+((x/10)%10),out);
@@ -610,7 +614,7 @@ void *gen_paf(void *args)
           { int x;
 
             stoa("\tdv:f:0.",out);
-            x = 10000 + (10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos);
+            x = (path->aepos > path->abpos) ? 10000 + (int)((10000ll*((path->aepos-path->abpos)-iid))/(path->aepos-path->abpos)) : 10000;  // patch: avoid /0 on zero-length end pieces
             fputc('0'+((x/1000)%10),out);
             fputc('0'+((x/100)%10),out);
             fputc('0'+((x/10)%10),out);
