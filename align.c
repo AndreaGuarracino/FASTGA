@@ -1460,9 +1460,28 @@ int Local_Alignment(Alignment *align, Work_Data *ework, Align_Spec *espec,
 
   selfie = (align->aseq == align->bseq);
 
-  while (((anti-hgh)>>1) < 0)
+  //  Keep only the start points (anti+k)/2,(anti-k)/2 inside the matrix [0,alen] x [0,blen].
+  //    A wave started past the end of a sequence never meets its terminator and reads memory
+  //    beyond it, and once such a wave dies the wave loop does not end.
+
+  while (low <= hgh && (((anti-hgh)>>1) < 0 || ((anti+hgh)>>1) > align->alen))
     hgh -= 1;
-   
+  while (low <= hgh && (((anti+low)>>1) < 0 || ((anti-low)>>1) > align->blen))
+    low += 1;
+  if (low > hgh)
+    { if (ACOMP(align->flags))
+        { apath->abpos = apath->aepos = align->alen;
+          apath->bbpos = apath->bepos = align->blen;
+        }
+      else
+        { apath->abpos = apath->aepos = 0;
+          apath->bbpos = apath->bepos = 0;
+        }
+      apath->diffs = 0;
+      apath->tlen  = 0;
+      return (0);
+    }
+
   if (lbord < 0)
     { if (selfie && low >= 0)
         minp = 1;
