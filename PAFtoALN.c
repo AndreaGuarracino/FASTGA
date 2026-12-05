@@ -139,6 +139,15 @@ typedef struct
     int   len;    //      otherwise it is the length,command pair at cptr.
   } Cigar_Position;
 
+  //  inGap returns whether base p of a scaffold, with contigs [f,e), lies in no contig (an N-gap)
+
+static int inGap(GDB_CONTIG *ctg, int f, int e, int64 p)
+{ for ( ; f < e; f++)
+    if (p < ctg[f].sbeg + ctg[f].clen)
+      return (p < ctg[f].sbeg);
+  return (1);
+}
+
   //  if apos or bpos < 0 then off the matrix, if next command is an indel then also
   //     want to skip as these are part of the gap between alignments.
   //  cigarPrefix moves the cursor C forward until both apos and bpos > 0 and the
@@ -169,14 +178,14 @@ static void cigarPrefix(Cigar_Position *C)
             { len  += apos;
               bpos -= apos;
               apos = 0;
-              if (bpos >= 0)
+              if (bpos >= 0 && len > 0)
                 goto found;
             }
           if (bpos < 0 && bpos + len >= 0)
             { len  += bpos;
               apos -= bpos;
               bpos = 0;
-              if (apos >= 0)
+              if (apos >= 0 && len > 0)
                 goto found;
             }
           apos += len;
@@ -208,7 +217,7 @@ typedef struct
 //        cigar: 0-terminated CIGAR string
 //        tspace: trace point spacing
 //        bundle: pointer to a TP "bundle"
-//  cigar2tp fills in the TP record for the alignment, but stops short if an insert or delete
+//  cigar2tp fills in the TP record for the alignment, but stops short if a deletion
 //     causes a byte overflow.  It returns a pointer into the cigar string of the last command
 //     it interpreted, '\0' if it got to the end.
 
@@ -240,11 +249,11 @@ static char *cigar2tp(Cigar_Position *C, int64 aend, int64 bend,
           if (len == 0)
             len = 1;
         }
-      if (apos >= aend || bpos >= bend)
+      x = interp[(int) (*c)];
+      if (((x == 1 || x >= 3) && apos >= aend) || (x >= 2 && bpos >= bend))
         { slen = len;
           break;
         }
-      x = interp[(int) (*c)];
       if ((x >= 3 || x == 1) && apos+len > aend)
         { slen = (apos+len)-aend;
           len = aend-apos;
@@ -287,18 +296,14 @@ static char *cigar2tp(Cigar_Position *C, int64 aend, int64 bend,
           bpos += len;
           break;
         case 2:
-          if ((bpos-blast) + len + (anext-apos) > 200)
-            { slen += len;
+          if ((bpos-blast) + len + (anext-apos) > 200 || (diff-dlast) + len + (anext-apos) > 200)
+            { slen += len;     //  b-span or diffs of the trace interval could pass a byte
               break;
             }
           bpos += len;
           diff += len;
           break;
         case 1:
-          if (TSPACE + len > 200)
-            { slen += len;
-              break;
-            }
           while (apos+len > anext)
             { inc = anext-apos; 
               apos += inc;
@@ -511,10 +516,12 @@ void *gen_1aln(void *args)
   int64  alen, blen, tlen;
   int64 *trace64;
   int    comp;
-  int    adel, bdel;
   int    bpos, epos;
+  int    npiece;
+  int64  aoff, boff, alast, blast, afirst, bfirst;
+  int64  pab, pae, pbb, pbe;
   int    aend, bend;
-  int    aectg, bectg, bfctg;   // scaffold contig bounds (patch: don't advance past them)
+  int    afctg, aectg, bectg, bfctg;   // scaffold contig bounds (patch: don't advance past them)
   int    i;
 
   input = fopen(iname,"r");
@@ -571,14 +578,15 @@ void *gen_1aln(void *args)
                          Prog_Name,fptrs[0],(int64) (ftello(input)-linelen));
           exit (1);
         }
-      bpos = strtol(fptrs[2], &eptr, 10);
-      epos = strtol(fptrs[3], &eptr, 10);
+      bpos = pab = strtol(fptrs[2], &eptr, 10);
+      epos = pae = strtol(fptrs[3], &eptr, 10);
       for (i = SCAFF1[index].fctg; i < SCAFF1[index].ectg; i++)
         if (bpos < CONTIG1[i].sbeg + CONTIG1[i].clen)
           break;
       ovl->aread = i;
       ovl->path.abpos = bpos - CONTIG1[i].sbeg;
       ovl->path.aepos = epos - CONTIG1[i].sbeg;
+      afctg = SCAFF1[index].fctg;
       aectg = SCAFF1[index].ectg;
 
       index = Hash_Lookup(BHASH, fptrs[5]);
@@ -588,8 +596,8 @@ void *gen_1aln(void *args)
                          Prog_Name,fptrs[5],(int64) (ftello(input)-linelen));
           exit (1);
         }
-      bpos = strtol(fptrs[7], &eptr, 10);
-      epos = strtol(fptrs[8], &eptr, 10);
+      bpos = pbb = strtol(fptrs[7], &eptr, 10);
+      epos = pbe = strtol(fptrs[8], &eptr, 10);
       comp = (*fptrs[4] == '-');
       if (comp)
         { for (i = SCAFF2[index].ectg-1; i >= SCAFF2[index].fctg; i--)
@@ -641,33 +649,46 @@ void *gen_1aln(void *args)
       bend = CONTIG2[ovl->bread].clen;
       aend = CONTIG1[ovl->aread].clen;
 
-      oneWriteLine(of,'a',0,0);
-
-      C->len = 0;
+      C->len  = 0;
       C->apos = ovl->path.abpos;
       C->bpos = ovl->path.bbpos;
       C->cptr = fptrs[i]+5;
 
-      cigarPrefix(C);   //  If starting in a gap skip it.
+      //  Walk the CIGAR and write one A per piece that lies within a contig of a and of b,
+      //    all in one chain (a) with the spacing (p) between consecutive pieces.  Pieces
+      //    end at contig ends (N-gaps) and at deletions too long for a trace interval.
 
-#ifdef DEBUG
-      printf("Initial skip: %d %d",C->apos-ovl->path.abpos,C->bpos-ovl->path.bbpos);
-      printf(" %d %.7s\n",C->len,C->cptr);
-      fflush(stdout);
-#endif
-
-      if (*C->cptr == '\0')
-        {   // pure-match alignment: cigarPrefix consumed the whole CIGAR. Record it with its
-            // original full coordinates and a single (0,0) tracepoint. ALNtoPAF short-cuts a (0,0) trace to "<aepos-abpos>=".
-          ovl->path.diffs = 0;
-          tps->trace[0] = 0;
-          tps->trace[1] = 0;
-          Write_Aln_Overlap(of,ovl);
-          Write_Aln_Trace(of,tps->trace,2,trace64,0);
-        }
-      else
+      npiece = 0;
       while (1)
-        { ovl->path.abpos = C->apos;
+        { while (C->apos >= aend && ovl->aread+1 < aectg)
+            { C->apos += CONTIG1[ovl->aread].sbeg;
+              ovl->aread += 1;
+              C->apos -= CONTIG1[ovl->aread].sbeg;
+              aend = CONTIG1[ovl->aread].clen;
+            }
+          while (C->bpos >= bend && (comp ? ovl->bread-1 >= bfctg : ovl->bread+1 < bectg))
+            { if (comp)
+                { C->bpos -= CONTIG2[ovl->bread].sbeg+CONTIG2[ovl->bread].clen;
+                  ovl->bread -= 1;
+                  C->bpos += CONTIG2[ovl->bread].sbeg+CONTIG2[ovl->bread].clen;
+                }
+              else
+                { C->bpos += CONTIG2[ovl->bread].sbeg;
+                  ovl->bread += 1;
+                  C->bpos -= CONTIG2[ovl->bread].sbeg;
+                }
+              bend = CONTIG2[ovl->bread].clen;
+            }
+
+          if (*C->cptr == '\0' || C->apos >= aend || C->bpos >= bend)   // done or past scaffold end
+            break;
+
+          if (C->apos < 0 || C->bpos < 0)   //  In a gap: skip to the next diagonal in both contigs
+            { cigarPrefix(C);
+              continue;
+            }
+
+          ovl->path.abpos = C->apos;
           ovl->path.bbpos = C->bpos;
 
 #ifdef DEBUG
@@ -681,69 +702,63 @@ void *gen_1aln(void *args)
           fflush(stdout);
 #endif
 
-          ovl->path.bepos = C->bpos;
-          ovl->path.aepos = C->apos;
-          ovl->path.diffs = tps->diff;
-          Write_Aln_Overlap(of,ovl);
-          Write_Aln_Trace(of,tps->trace,tps->tlen,trace64,0);
+          if (C->apos > ovl->path.abpos && C->bpos > ovl->path.bbpos)   // not an indel alone
+            { aoff = CONTIG1[ovl->aread].sbeg;
+              if (comp)
+                boff = -(CONTIG2[ovl->bread].sbeg+CONTIG2[ovl->bread].clen);
+              else
+                boff = CONTIG2[ovl->bread].sbeg;
+              if (npiece == 0)
+                { oneWriteLine(of,'a',0,0);
+                  afirst = aoff + ovl->path.abpos;
+                  bfirst = boff + ovl->path.bbpos;
+                }
+              else if (aoff+ovl->path.abpos > alast || boff+ovl->path.bbpos > blast)
+                { oneInt(of,0) = (aoff+ovl->path.abpos) - alast;
+                  oneInt(of,1) = (boff+ovl->path.bbpos) - blast;
+                  oneWriteLine(of,'p',0,0);
+                }
+              ovl->path.aepos = C->apos;
+              ovl->path.bepos = C->bpos;
+              ovl->path.diffs = tps->diff;
+              Write_Aln_Overlap(of,ovl);
+              Write_Aln_Trace(of,tps->trace,tps->tlen,trace64,0);
+              alast   = aoff + C->apos;
+              blast   = boff + C->bpos;
+              npiece += 1;
+            }
 
-          if (*C->cptr == '\0')
-            break;
+          //  Skip an indel that ended the piece: a deletion too long for a trace interval or at a contig end
 
-          adel = bdel = 0;
           if (interp[(int) (*C->cptr)] == 1)
-            { adel += C->len;
-              C->apos += C->len;
+            { C->apos += C->len;
               C->cptr += 1;
               C->len   = 0;
             }
           else if (interp[(int) (*C->cptr)] == 2)
-            { bdel += C->len;
-              C->bpos += C->len;
+            { C->bpos += C->len;
               C->cptr += 1;
               C->len   = 0;
             }
-          while (C->apos >= aend && ovl->aread+1 < aectg)
-            { C->apos += CONTIG1[ovl->aread].sbeg;
-              ovl->aread += 1;
-              C->apos -= CONTIG1[ovl->aread].sbeg;
-              aend = CONTIG1[ovl->aread].clen;
-            }
-          while (C->bpos >= bend && (comp ? ovl->bread-1 >= bfctg : ovl->bread+1 < bectg))
-            { if (comp)
-                { C->bpos -= CONTIG2[ovl->bread].sbeg+CONTIG2[ovl->bread].clen;
-                  ovl->bread -= 1;
-                  C->bpos += CONTIG2[ovl->bread].sbeg+CONTIG2[ovl->bread].clen;
-                  bend = CONTIG1[ovl->bread].clen;
-                }
-              else
-                { C->bpos += CONTIG2[ovl->bread].sbeg;
-                  ovl->bread += 1;
-                  C->bpos -= CONTIG2[ovl->bread].sbeg;
-                  bend = CONTIG1[ovl->bread].clen;
-                }
-            }
+        }
 
-          if (C->apos >= aend || C->bpos >= bend)   // terminal end-gap at scaffold edge: stop
-            break;
+      if (npiece == 0)
+        fprintf(stderr,"%s: Warning: no aligned bases outside N-gaps, alignment not written (offset %lld)\n",
+                       Prog_Name,(int64) (ftello(input)-linelen));
 
-          adel -= C->apos;
-          bdel -= C->bpos;
-          cigarPrefix(C);
-          adel += C->apos;
-          bdel += C->bpos;
+      //  The chain must span the alignment unless an end lies in an N-gap.  A terminal
+      //    deletion too long for a trace interval cannot be represented.
 
-#ifdef DEBUG
-          printf("Internal skip: %d %d",adel,bdel);
-          printf(" %d %.7s\n",C->len,C->cptr);
-          fflush(stdout);
-#endif
-
-          if (adel+bdel > 0)
-            { oneInt(of,0) = adel;
-              oneInt(of,1) = bdel;
-              oneWriteLine(of,'p',0,0);
-            }
+      else if (((afirst != pab || bfirst != (comp ? -pbe : pbb))
+                   && ! inGap(CONTIG1,afctg,aectg,pab) && ! inGap(CONTIG2,bfctg,bectg,comp ? pbe-1 : pbb))
+            || ((alast != pae || blast != (comp ? -pbb : pbe))
+                   && ! inGap(CONTIG1,afctg,aectg,pae-1) && ! inGap(CONTIG2,bfctg,bectg,comp ? pbb : pbe-1)))
+        { fprintf(stderr,"%s: %s [%lld,%lld] vs %s [%lld,%lld] would become [%lld,%lld] vs [%lld,%lld]:\n",
+                         Prog_Name,fptrs[0],pab,pae,fptrs[5],pbb,pbe,afirst,alast,
+                         comp ? -blast : bfirst,comp ? -bfirst : blast);
+          fprintf(stderr,"%*s a terminal indel is too long for a trace interval or spans an N-gap, trim it (offset %lld)\n",
+                         (int) strlen(Prog_Name),"",(int64) (ftello(input)-linelen));
+          exit (1);
         }
 
 #ifdef DEBUG
