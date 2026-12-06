@@ -152,6 +152,26 @@ typedef struct
 extern int rmsd_sort(uint8 *array, int64 nelem, int rsize, int ksize,
                      int nparts, int64 *part, int nthreads, Range *range);
 
+//  A .1gdb/.gix made only for this run (no -k) goes in the -P directory under a name
+//  unique to this process, so the source's directory stays untouched and runs on the
+//  same source do not clash.
+
+static void Temp_Precursor(char **path, char **root, char **tpath, int side)
+{ char *r;
+
+  r = Malloc(strlen(*root)+30,"Allocating precursor root");
+  if (r == NULL)
+    exit (1);
+  sprintf(r,"%s.%d.%d",*root,(int) getpid(),side);
+  free(*root);
+  free(*tpath);
+  *path  = SORT_PATH;
+  *root  = r;
+  *tpath = Strdup(Catenate(SORT_PATH,"/",r,".1gdb"),"Allocating precursor path");
+  if (*tpath == NULL)
+    exit (1);
+}
+
 static void Clean_Exit(int status)
 { char *command;
   int   fail;
@@ -4753,6 +4773,11 @@ int main(int argc, char *argv[])
           }
       }
 
+    if (TYPE1 < IS_GDB && !KEEP)
+      Temp_Precursor(&PATH1,&ROOT1,&tpath1,1);
+    if (TYPE2 < IS_GDB && !KEEP)
+      Temp_Precursor(&PATH2,&ROOT2,&tpath2,2);
+
     if (TYPE1 <= IS_GDB || NMASK1 > 0)
       { char *command;
         int   nchar, k;
@@ -4769,9 +4794,9 @@ int main(int argc, char *argv[])
 
         if (TYPE1 < IS_GDB)
           { if (LOG_FILE)
-              sprintf(command,"FAtoGDB%s -L:%s %s",VERBOSE?" -v":"",LOG_PATH,SPATH1);
+              sprintf(command,"FAtoGDB%s -L:%s %s %s",VERBOSE?" -v":"",LOG_PATH,SPATH1,tpath1);
             else
-              sprintf(command,"FAtoGDB%s %s",VERBOSE?" -v":"",SPATH1);
+              sprintf(command,"FAtoGDB%s %s %s",VERBOSE?" -v":"",SPATH1,tpath1);
             if (system(command) != 0)
               { fprintf(stderr,"\n%s: Call to FAtoGDB failed\n",Prog_Name);
                 exit (1);
@@ -4813,9 +4838,9 @@ int main(int argc, char *argv[])
 
         if (TYPE2 < IS_GDB)
           { if (LOG_FILE)
-              sprintf(command,"FAtoGDB%s -L:%s %s",VERBOSE?" -v":"",LOG_PATH,SPATH2);
+              sprintf(command,"FAtoGDB%s -L:%s %s %s",VERBOSE?" -v":"",LOG_PATH,SPATH2,tpath2);
             else
-              sprintf(command,"FAtoGDB%s %s",VERBOSE?" -v":"",SPATH2);
+              sprintf(command,"FAtoGDB%s %s %s",VERBOSE?" -v":"",SPATH2,tpath2);
             if (system(command) != 0)
               { fprintf(stderr,"\n%s: Call to FAtoGDB failed\n",Prog_Name);
                 Clean_Exit(1);
