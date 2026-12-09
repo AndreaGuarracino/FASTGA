@@ -1251,7 +1251,7 @@ static void *compress_thread(void *args)
         { for (k = 3; k < MBYTES; k++)
             *b++ = sarray[x+k];
           *b++ = flc;
-          flc  = 40;
+          flc  = KMER;   //  lcp of equal k-mers: the k-mer length, not 40 (FastGA indexes vlcp[0..KMER])
           for (k = MBYTES; k < swide; k++)
             *b++ = sarray[x+k];
           x += swide;
