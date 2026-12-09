@@ -59,7 +59,7 @@ static int EXO_SIZE = sizeof(Overlap) - sizeof(void *);
 #define    PAFS         0x4
 #define    PAFL         0x8
 
-static char *Usage[] = { "[-vkMS] [-L:<log:path>] [-T<int(8)>] [-P<dir($TMPDIR)>] [<format(-paf)>]",
+static char *Usage[] = { "[-vkMSH] [-L:<log:path>] [-T<int(8)>] [-P<dir($TMPDIR)>] [<format(-paf)>]",
                          "[-f<int(10)>] [-c<int(85)> [-s<int(1000)>] [-l<int(100)>] [-i<float(.7)]",
                          "  <source1:path>[<precursor>] (#[<mask>[.1bed]])*",
                          "[ <source2:path>[<precursor>] (#[<mask>[.1bed]])* ]"
@@ -82,6 +82,7 @@ static int    NTHREADS;    //  -T
 static char  *SORT_PATH;   //  -P
 static int    KEEP;        //  -k
 static int    SYMMETRIC;   //  -S
+static int    HAP_SEEDS;   //  -H: choose seeds per haplotype group
 static int    SOFT_MASK;   //  Do softmask
 static int    SELF;        //  Comparing A to A, or A to B?
 static int    OUT_TYPE;    //  -paf = 0; -psl = 1; -one = 2
@@ -130,6 +131,11 @@ static int   *Select;    //  Select[bucket] = thread file for bucket
 static int   *IDBsplit;  //  GDB split: contigs [DBsplit[p],DBsplit[p+1])
 static int   *Perm1;     //  Sorted contig permutation of gdb1
 static int   *Perm2;     //  Sorted contig permutation of gdb2
+
+static int   *Group1;    //  Group1[c] = haplotype group of contig # c of a P1 post
+static int   *Group2;    //  Group2[c] = haplotype group of contig # c of a P2 post
+static int    NGROUP1;   //  # of groups in gdb1
+static int    NGROUP2;   //  # of groups in gdb2
 
 typedef struct
   { uint8 *bufr;
@@ -594,6 +600,159 @@ static inline void JumpTo_Post_Index(Post_List *P, int64 del)
 
 /***********************************************************************************************
  *
+ *   HAPLOTYPE GROUPS:  a target k-mer that shares a longer prefix with a query k-mer hides the
+ *     shorter matches of all other targets.  So a near-identical haplotype in the target set
+ *     removes the seeds to a distant one.  With -H seeds are therefore chosen per group: the
+ *     PanSN prefix SAMPLE#HAP# of a contig's scaffold name (names without two '#' form one
+ *     group).  Without -H the genome is one group: FastGA's original rule.
+ *
+ **********************************************************************************************/
+
+static int *make_groups(GDB *gdb, int *perm, int *ngroup)
+{ int  *sgrp, *grp, *ghead, *glen;
+  int   s, g, c, n, len;
+  char *h, *x;
+
+  sgrp  = Malloc(sizeof(int)*gdb->nscaff,"Allocating scaffold groups");
+  ghead = Malloc(sizeof(int)*gdb->nscaff,"Allocating group heads");
+  glen  = Malloc(sizeof(int)*gdb->nscaff,"Allocating group prefix lengths");
+  grp   = Malloc(sizeof(int)*gdb->ncontig,"Allocating contig groups");
+  if (sgrp == NULL || ghead == NULL || glen == NULL || grp == NULL)
+    Clean_Exit(1);
+
+  n = 0;
+  for (s = 0; s < gdb->nscaff; s++)
+    { if (!HAP_SEEDS)              //  without -H the whole genome is one group
+        { sgrp[s] = 0;
+          n = 1;
+          continue;
+        }
+      h   = gdb->headers + gdb->scaffolds[s].hoff;
+      len = strcspn(h," \t");
+      x   = memchr(h,'#',len);
+      if (x != NULL)
+        x = memchr(x+1,'#',len-((x+1)-h));
+      len = (x == NULL) ? 0 : (x-h)+1;
+      for (g = n-1; g >= 0; g--)     //  latest group first: a haplotype's scaffolds are adjacent
+        if (glen[g] == len && strncmp(gdb->headers + gdb->scaffolds[ghead[g]].hoff,h,len) == 0)
+          break;
+      if (g < 0)
+        { g = n++;
+          ghead[g] = s;
+          glen[g]  = len;
+        }
+      sgrp[s] = g;
+    }
+  for (c = 0; c < gdb->ncontig; c++)
+    grp[c] = sgrp[gdb->contigs[perm[c]].scaf];
+
+  free(glen);
+  free(ghead);
+  free(sgrp);
+  *ngroup = n;
+  return (grp);
+}
+
+typedef struct
+  { uint8 **ent;     //  chosen entries
+    uint8  *len;     //  their seed (prefix) length
+    int     cap;     //  # of entries a range may have: FREQ per group
+    int    *gclm;    //  gclm[g] == qstamp: group g already has its longest match for this query
+    int    *glev;    //  glev[g] == lstamp: gcnt[g] counts group g at the current level
+    int    *gcnt;
+    int     qstamp, lstamp;
+  } Seeds;
+
+static void new_seeds(Seeds *S, int ngroup)
+{ S->cap  = FREQ*ngroup;
+  S->ent  = Malloc(sizeof(uint8 *)*S->cap,"Allocating seed choice");
+  S->len  = Malloc(S->cap,"Allocating seed choice");
+  S->gclm = Malloc(sizeof(int)*ngroup,"Allocating seed choice");
+  S->glev = Malloc(sizeof(int)*ngroup,"Allocating seed choice");
+  S->gcnt = Malloc(sizeof(int)*ngroup,"Allocating seed choice");
+  if (S->ent == NULL || S->len == NULL || S->gclm == NULL || S->glev == NULL || S->gcnt == NULL)
+    Clean_Exit(1);
+  bzero(S->gclm,sizeof(int)*ngroup);
+  bzero(S->glev,sizeof(int)*ngroup);
+  S->qstamp = S->lstamp = 0;
+}
+
+static void free_seeds(Seeds *S)
+{ free(S->gcnt);
+  free(S->glev);
+  free(S->gclm);
+  free(S->len);
+  free(S->ent);
+}
+
+static inline int entry_group(uint8 *e, int *grp, int cpos, int cbyte)
+{ int64 c = 0;
+
+  memcpy(&c,e+PAYOFF+cpos,cbyte);
+  return (grp[c & ~(((int64) 0x80) << (8*(cbyte-1)))]);
+}
+
+//  Choose the seeds of a query k-mer among the sorted cached entries of the searched genome.
+//    vlcp[l] (12 <= l <= plen) is the first entry sharing >= l bases with the query, and beg is
+//    the first entry after the plen range or one whose lcp with its predecessor marks the end of
+//    a range (the cache ends with lcp 11).  For each group, keep the entries that share the
+//    group's longest prefix with the query, if fewer than FREQ: the seeds the query gets when the
+//    group is the only target.  Stop when a range exceeds FREQ entries per group.  skip is the
+//    query's own entry (self) or NULL: it counts toward its group's FREQ, as in FastGA's self
+//    mode, but is never chosen and does not settle its group.  cpos/cbyte place the contig # in an entry's payload.
+
+static int choose_seeds(Seeds *S, uint8 **vlcp, int plen, uint8 *beg, int kbyte,
+                        int *grp, int ngroup, int cpos, int cbyte, uint8 *skip)
+{ uint8 *lo, *hi, *nlo, *nhi, *e;
+  int    l, g, n, claimed, pass;
+
+  S->qstamp += 1;
+  n = claimed = 0;
+  lo = hi = NULL;
+  for (l = plen; l >= 12 && claimed < ngroup; l--)
+    { nlo = vlcp[l];
+      nhi = (hi == NULL) ? beg : hi;
+      while (nhi[LBYTE] >= l)
+        nhi += kbyte;
+      if ((nhi-nlo)/kbyte > S->cap)
+        break;
+      S->lstamp += 1;
+      for (pass = 0; pass < 3; pass++)        //  count, choose, claim the groups new at level l
+        for (e = nlo; e < nhi; e += kbyte)
+          { if (e == lo && hi > lo)       //  skip the range of the previous level
+              { e = hi-kbyte;
+                continue;
+              }
+            g = entry_group(e,grp,cpos,cbyte);
+            if (S->gclm[g] == S->qstamp || (e == skip && pass > 0))
+              continue;                   //  the query's own entry counts toward -f only
+            if (pass == 0)
+              { if (S->glev[g] != S->lstamp)
+                  { S->glev[g] = S->lstamp;
+                    S->gcnt[g] = 0;
+                  }
+                S->gcnt[g] += 1;
+              }
+            else if (pass == 1)
+              { if (S->gcnt[g] < FREQ)
+                  { S->ent[n] = e;
+                    S->len[n] = l;
+                    n += 1;
+                  }
+              }
+            else if (S->glev[g] == S->lstamp)
+              { S->gclm[g] = S->qstamp;
+                claimed += 1;
+              }
+          }
+      lo = nlo;
+      hi = nhi;
+    }
+  return (n);
+}
+
+/***********************************************************************************************
+ *
  *   ADAPTAMER MERGE THREAD:  
  *     For each k-mer in T1
  *       Find the longest prefix match to one or more k-mers in T2.
@@ -644,12 +803,18 @@ static void *new_merge_thread(void *args)
 
   int     cpre;
   uint8  *ctop, *suf1;
-  int     kbyte, kfreq;
+  int     kbyte;
 
   int     eorun, plen, mlen;
   uint8  *rcur, *rend;
   uint8  *vlcp[KMER+1];
-  uint8  *low, *hgh, *top;
+
+  Seeds   S;                         //  seeds of the current query k-mer, chosen per group
+  int     nsel, s, slen;
+  int    *grp   = flip ? Group1 : Group2;
+  int     ngrp  = flip ? NGROUP1 : NGROUP2;
+  int     cpos  = flip ? IPOST : JPOST;
+  int     cbyt  = flip ? ICONT : JCONT;
 
   int64  acont;
   uint8 *aptr  = (uint8 *) (&acont);
@@ -682,7 +847,8 @@ static void *new_merge_thread(void *args)
   nhits  = 0;
   tseed  = 0;
   kbyte  = T2->pbyte;
-  kfreq  = FREQ * kbyte;
+  new_seeds(&S,ngrp);
+  nsel   = 0;
 
   acont = 0;
   First_Kmer_Entry(T1);
@@ -821,43 +987,12 @@ static void *new_merge_thread(void *args)
       do rend += kbyte; while (rend[LBYTE] >= KMER);
       eorun = 1;
 
-    range:                                     //  Find full T2 range
-      low = vlcp[plen];
-      hgh = rend;
-      top = low+kfreq;
-      if (!eorun)
-        { do
-            { hgh += kbyte;
-              if (hgh > top)
-                break;
-            }
-          while (hgh[LBYTE] >= plen);
-        }
-
-#ifdef DEBUG_MERGE
-      fst_in = 1;
-      printf("-> %d[%lld,%lld]",plen,Tdp+(vlcp[plen]-cache)/kbyte,Tdp+(rend-cache)/kbyte);
-      printf(" %d [%lld,%lld]\n",eorun,Tdp+(low-cache)/kbyte,Tdp+(hgh-cache)/kbyte);
-      fflush(stdout);
-#endif
+    range:                                     //  Choose the seeds in the T2 ranges
+      nsel = choose_seeds(&S,vlcp,plen,eorun ? rend : rend+kbyte,kbyte,grp,ngrp,cpos,cbyt,NULL);
 
     pairs:                                        //  Push pairs
-      if (hgh >= top)
-        {
-#ifdef DEBUG_MERGE
-          printf("      %lld: Freq %ld\n",T1->cidx,(hgh-low)/kbyte);
-#endif
-          continue;
-        }
-      if (SOFT_MASK)
-        mlen = plen;
-      if (suf1[CBYTE] >= mlen)
-        {
-#ifdef DEBUG_MERGE
-          printf("      %lld: Masked %d\n",T1->cidx,suf1[CBYTE]);
-#endif
-          continue;
-        }
+      if (nsel == 0)
+        continue;
       if (flip)
         { int       adest, bsign;
           IOBuffer *ou;
@@ -865,8 +1000,13 @@ static void *new_merge_thread(void *args)
 
           pay1 = suf1+PAYOFF;
           bsign = (pay1[JSIGN] & 0x80);
-          for (p = low+PAYOFF; p < hgh; p += kbyte)
-            {
+          for (s = 0; s < nsel; s++)
+            { p    = S.ent[s]+PAYOFF;
+              slen = S.len[s];
+              if (SOFT_MASK)
+                mlen = slen;
+              if (suf1[CBYTE] >= mlen)
+                continue;
 #ifdef DEBUG_MERGE
               if (fst_in)
                 { int64 ip;
@@ -874,7 +1014,7 @@ static void *new_merge_thread(void *args)
  
                   ss = (p[ISIGN] & 0x80);
                   p[ISIGN] &= 0x7f;
-                  printf("      %ld: %c",(p-low)/kbyte,ss?'-':'+');
+                  printf("      %d: %c",s,ss?'-':'+');
                   ip = 0;
                   memcpy((uint8 *) (&ip),p+IPOST,ICONT);
                   printf(" %4d",Perm1[ip]);
@@ -895,14 +1035,14 @@ static void *new_merge_thread(void *args)
               else
                 ou = nunit + adest;
               btop = ou->btop;
-              *btop++ = plen;
+              *btop++ = slen;
               memcpy(btop,p,IBYTE);
               btop += IBYTE;
               memcpy(btop,pay1,JBYTE);
               btop += JBYTE;
  
               nhits += 1;
-              tseed += plen;
+              tseed += slen;
 
               ou->buck[acont] += 1;
 
@@ -958,8 +1098,13 @@ static void *new_merge_thread(void *args)
   
           adest = Select[acont];
   
-          for (p = low+PAYOFF; p < hgh; p += kbyte)
-            {
+          for (s = 0; s < nsel; s++)
+            { p    = S.ent[s]+PAYOFF;
+              slen = S.len[s];
+              if (SOFT_MASK)
+                mlen = slen;
+              if (suf1[CBYTE] >= mlen)
+                continue;
 #ifdef DEBUG_MERGE
               if (fst_in)
                 { int64 ip;
@@ -967,7 +1112,7 @@ static void *new_merge_thread(void *args)
   
                   ss = (p[JSIGN] & 0x80);
                   p[JSIGN] &= 0x7f;
-                  printf("      %ld: %c",(p-low)/kbyte,ss?'-':'+');
+                  printf("      %d: %c",s,ss?'-':'+');
                   ip = 0;
                   memcpy((uint8 *) (&ip),p+JPOST,JCONT);
                   printf(" %4d",Perm2[ip]);
@@ -987,14 +1132,14 @@ static void *new_merge_thread(void *args)
               else
                 ou = nunit + adest;
               btop = ou->btop;
-              *btop++ = plen;
+              *btop++ = slen;
               memcpy(btop,pay1,IBYTE);
               btop += IBYTE;
               memcpy(btop,p,JBYTE);
               btop += JBYTE;
 
               nhits += 1;
-              tseed += plen;
+              tseed += slen;
   
               ou->buck[acont] += 1;
   
@@ -1047,6 +1192,7 @@ static void *new_merge_thread(void *args)
       }
   }
 
+  free_seeds(&S);
   parm->nhits = nhits;
   parm->tseed = tseed;
   return (NULL);
@@ -1653,12 +1799,14 @@ static void *new_self_merge_thread(void *args)
 
   int     cpre;
   uint8  *ctop, *suf1;
-  int     kbyte, kfreq;
+  int     kbyte;
 
   int     eorun, plen, mlen;
   uint8  *rcur, *rend;
   uint8  *vlcp[KMER+1];
-  uint8 *low, *hgh, *top;
+
+  Seeds   S;                         //  seeds of the current query k-mer, chosen per group
+  int     nsel, s, slen;
 
   int64  icont;
   uint8 *iptr = (uint8 *) (&icont);
@@ -1690,7 +1838,7 @@ static void *new_self_merge_thread(void *args)
   nhits = 0;
   tseed = 0;
   kbyte = T1->pbyte;
-  kfreq = FREQ * kbyte;
+  new_seeds(&S,NGROUP1);
 
   icont = 0;
   First_Kmer_Entry(T1);
@@ -1790,41 +1938,9 @@ static void *new_self_merge_thread(void *args)
 
       //  Get pairs;
 
-      low = vlcp[plen];
-      hgh = rend;
-      top = low+kfreq;
-      if (!eorun)
-        { do
-            { hgh += kbyte;
-              if (hgh > top)
-                break;
-            }
-          while (hgh[LBYTE] >= plen);
-        }
-
-#ifdef DEBUG_MERGE
-      fst_in = 1;
-      printf("-> %d[%lld,%lld]",plen,Tdp+(vlcp[plen]-cache)/kbyte,Tdp+(rend-cache)/kbyte);
-      printf(" %d [%lld,%lld]\n",eorun,Tdp+(low-cache)/kbyte,Tdp+(hgh-cache)/kbyte);
-      fflush(stdout);
-#endif
-
-      if (hgh >= top)
-        {
-#ifdef DEBUG_MERGE
-          printf("      %lld: Freq %ld\n",T1->cidx,(hgh-low)/kbyte);
-#endif
-          continue;
-        }
-      if (SOFT_MASK)
-        mlen = plen;
-      if (suf1[CBYTE] >= mlen)
-        {
-#ifdef DEBUG_MERGE
-          printf("      %lld: Masked %d\n",T1->cidx,suf1[CBYTE]);
-#endif
-          continue;
-        }
+      nsel = choose_seeds(&S,vlcp,plen,eorun ? rend : rend+kbyte,kbyte,Group1,NGROUP1,IPOST,ICONT,suf1);
+      if (nsel == 0)
+        continue;
 
       { int       idest, isign, jsign;
         IOBuffer *ou;
@@ -1837,8 +1953,12 @@ static void *new_self_merge_thread(void *args)
         memcpy(iptr,pay1+IPOST,ICONT);
         idest = Select[icont];
 
-        for (p = low+PAYOFF; p < hgh; p += kbyte)
-          { if (p == pay1)
+        for (s = 0; s < nsel; s++)
+          { p    = S.ent[s]+PAYOFF;
+            slen = S.len[s];
+            if (SOFT_MASK)
+              mlen = slen;
+            if (p == pay1 || suf1[CBYTE] >= mlen)
               continue;
 #ifdef DEBUG_MERGE
             if (fst_in)
@@ -1867,14 +1987,14 @@ static void *new_self_merge_thread(void *args)
             else
               ou = cunit + idest;
             btop = ou->btop;
-            *btop++ = plen;
+            *btop++ = slen;
             memcpy(btop,pay1,IBYTE);
             btop += IBYTE;
             memcpy(btop,p,JBYTE);
             btop += JBYTE;
 
             nhits += 1;
-            tseed += plen;
+            tseed += slen;
   
             ou->buck[icont] += 1;
   
@@ -1931,6 +2051,7 @@ static void *new_self_merge_thread(void *args)
       }
   }
 
+  free_seeds(&S);
   parm->nhits = nhits/2;
   parm->tseed = tseed/2;
   return (NULL);
@@ -4509,7 +4630,7 @@ int main(int argc, char *argv[])
       if (argv[i][0] == '-')
         switch (argv[i][1])
         { default:
-            ARG_FLAGS("vkMS")
+            ARG_FLAGS("vkMSH")
             break;
           case '1':
             if (strncmp(argv[i]+1,"1:",2) == 0)
@@ -4616,6 +4737,7 @@ int main(int argc, char *argv[])
     KEEP      = flags['k'];
     SOFT_MASK = flags['M'] || (NMASK1 > 0) || (NMASK2 > 0);
     SYMMETRIC = flags['S'];
+    HAP_SEEDS = flags['H'];
 
     if (argc != 3 && argc != 2)
       { fprintf(stderr,"\nUsage: %s %s\n",Prog_Name,Usage[0]);
@@ -4637,6 +4759,8 @@ int main(int argc, char *argv[])
         fprintf(stderr,"      -k: Keep any generated .1gdb's and .gix's.\n");
         fprintf(stderr,"      -M: Use GIX soft masks (if no # arguments).\n");
         fprintf(stderr,"      -S: Use symmetric seeding (not recommended).\n");
+        fprintf(stderr,"      -H: Choose seeds per target haplotype (PanSN SAMPLE#HAP# prefix of\n");
+        fprintf(stderr,"          the sequence names), each with its own -f cutoff.\n");
         fprintf(stderr,"      -T: Number of threads to use.\n");
         fprintf(stderr,"      -P: Directory to use for temporary files.\n");
         fprintf(stderr,"\n");
@@ -5200,10 +5324,28 @@ int main(int argc, char *argv[])
       }
 #endif
 
+    Group1 = make_groups(gdb1,Perm1,&NGROUP1);
+    if (SELF)
+      { Group2  = Group1;
+        NGROUP2 = NGROUP1;
+      }
+    else
+      Group2 = make_groups(gdb2,Perm2,&NGROUP2);
+    if (VERBOSE && HAP_SEEDS)
+      fprintf(stderr,"\n  Seeds chosen per haplotype group: %d in %s, %d in %s\n",
+                     NGROUP1,ROOT1,NGROUP2,SELF?ROOT1:ROOT2);
+    if (LOG_FILE && HAP_SEEDS)
+      fprintf(LOG_FILE,"\n  Seeds chosen per haplotype group: %d in %s, %d in %s\n",
+                       NGROUP1,ROOT1,NGROUP2,SELF?ROOT1:ROOT2);
+
     if (SELF)
       self_adaptamer_merge(T1,P1,gdb1->seqtot);
     else
       adaptamer_merge(T1,T2,P1,P2,gdb1->seqtot);
+
+    if (Group2 != Group1)
+      free(Group2);
+    free(Group1);
 
     if (VERBOSE)
       TimeTo(stderr,0,LOG_FILE==NULL);
