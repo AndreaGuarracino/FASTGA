@@ -673,8 +673,8 @@ void distribute(GDB *gdb)
     n = 1;
     t = buck[NUM_BUCK-1]/NPARTS;
     for (i = 0; i < NUM_BUCK; i++)
-      { if (buck[i] >= t)
-          { if (buck[i]-t > t-buck[i-1])
+      { if (n < NPARTS && buck[i] >= t)      //  fewer k-mers than parts: t stays 0, so stop at NPARTS
+          { if (buck[i]-t > t-(i > 0 ? buck[i-1] : 0))
               { Select[i] = n;
                 Ksplit[n] = i;
               }
