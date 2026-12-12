@@ -3411,7 +3411,7 @@ static void align_contigs(uint8 *beg, uint8 *end, int swide, int ctg1, int ctg2,
                               }
 
                             rlen = path->aepos - path->abpos;
-                            if (rlen >= alnMin && alnRate*rlen >= path->diffs)
+                            if (rlen > 0 && rlen >= alnMin && alnRate*rlen >= path->diffs)   //  -l < 51: alnMin <= 0
                               { Compress_TraceTo8(ovl,0);
                                 if (fwrite(ovl,OVL_SIZE,1,tfile) != 1)
                                   { fprintf(stderr,
