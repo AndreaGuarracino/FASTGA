@@ -100,7 +100,7 @@ char *Strdup(char *name, char *mesg)
     { if (mesg == NULL)
         EPRINTF("Out of memory");
       else
-        EPRINTF("%s: Out of memory (%s)",mesg);
+        EPRINTF("Out of memory (%s)",mesg);
       EXIT(NULL);
     }
   return (s);
@@ -113,9 +113,9 @@ char *Strndup(char *name, int len, char *mesg)
     return (NULL);
   if ((s = strndup(name,len)) == NULL)
     { if (mesg == NULL)
-        EPRINTF("%s: Out of memory");
+        EPRINTF("Out of memory");
       else
-        EPRINTF("%s: Out of memory (%s)",mesg);
+        EPRINTF("Out of memory (%s)",mesg);
       EXIT(NULL);
     }
   return (s);
