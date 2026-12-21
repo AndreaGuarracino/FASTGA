@@ -127,7 +127,7 @@ FILE *Fopen(char *name, char *mode)
   if (name == NULL || mode == NULL)
     return (NULL);
   if ((f = fopen(name,mode)) == NULL)
-    { EPRINTF("%s: Cannot open %s for '%s'",name,mode);
+    { EPRINTF("Cannot open %s for '%s'",name,mode);
       EXIT(NULL);
     }
   return (f);

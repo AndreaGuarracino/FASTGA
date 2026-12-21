@@ -18,6 +18,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 
 #include "GDB.h"
 #include "align.h"
@@ -706,6 +707,18 @@ int main(int argc, char *argv[])
       { fprintf(stderr,"%s: Only one of -s or -S can be set\n",Prog_Name);
         exit (1);
       }
+
+    //  Each thread holds up to 4 files (.1aln, 2 .bps, .paf part): fit -T to the open-file limit
+
+    { struct rlimit rl;
+
+      if (getrlimit(RLIMIT_NOFILE,&rl) == 0 && rl.rlim_cur != RLIM_INFINITY
+                                           && 4*(rlim_t) NTHREADS + 32 > rl.rlim_cur)
+        { NTHREADS = (rl.rlim_cur > 36) ? (rl.rlim_cur-32)/4 : 1;
+          fprintf(stderr,"%s: -T lowered to %d to fit the open-file limit of %lu\n",
+                         Prog_Name,NTHREADS,(unsigned long) rl.rlim_cur);
+        }
+    }
 
     parm = Malloc(sizeof(Packet)*NTHREADS,"Allocating thread records");
     if (parm == NULL)
