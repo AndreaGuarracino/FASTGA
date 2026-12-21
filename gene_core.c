@@ -100,7 +100,7 @@ char *Strdup(char *name, char *mesg)
     { if (mesg == NULL)
         EPRINTF("Out of memory");
       else
-        EPRINTF("%s: Out of memory (%s)",mesg);
+        EPRINTF("Out of memory (%s)",mesg);
       EXIT(NULL);
     }
   return (s);
@@ -113,9 +113,9 @@ char *Strndup(char *name, int len, char *mesg)
     return (NULL);
   if ((s = strndup(name,len)) == NULL)
     { if (mesg == NULL)
-        EPRINTF("%s: Out of memory");
+        EPRINTF("Out of memory");
       else
-        EPRINTF("%s: Out of memory (%s)",mesg);
+        EPRINTF("Out of memory (%s)",mesg);
       EXIT(NULL);
     }
   return (s);
@@ -127,7 +127,7 @@ FILE *Fopen(char *name, char *mode)
   if (name == NULL || mode == NULL)
     return (NULL);
   if ((f = fopen(name,mode)) == NULL)
-    { EPRINTF("%s: Cannot open %s for '%s'",name,mode);
+    { EPRINTF("Cannot open %s for '%s'",name,mode);
       EXIT(NULL);
     }
   return (f);
