@@ -222,7 +222,7 @@ int Get_GDB_Paths(char *source, char *target, char **spath, char **tpath, int no
   if (i == 4)
     { e = SROOT + strlen(SROOT);
       for (i = 1; i < 4; i++)
-        if (strcmp(e-suflen[i],suffix[i]) == 0)
+        if (e-SROOT >= suflen[i] && strcmp(e-suflen[i],suffix[i]) == 0)
           break;
       if (i >= 4)
         { EPRINTF("Could not find valid extension of %s",SROOT);
@@ -237,7 +237,7 @@ int Get_GDB_Paths(char *source, char *target, char **spath, char **tpath, int no
   else if (i == 0)
     { e = SROOT + strlen(SROOT);
       for (i = tmax; i >= 1; i--)
-        if (strcmp(e-suflen[i],suffix[i]) == 0 && i != 4)
+        if (e-SROOT >= suflen[i] && strcmp(e-suflen[i],suffix[i]) == 0 && i != 4)
           break;
       if (i > 0)
         { e[-suflen[i]] = '\0';
